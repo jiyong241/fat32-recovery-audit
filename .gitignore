@@ -1,0 +1,8 @@
+# Keep all case data, generated output and local files out of this repository.
+*
+!/.gitignore
+!/README.md
+!/audit.py
+!/fat32.py
+!/demo.py
+!/test_audit.py
