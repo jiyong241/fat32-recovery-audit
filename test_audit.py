@@ -1,11 +1,12 @@
 """Tests use generated layouts only. No external disk images are needed."""
 import json
+from hashlib import sha256
 from pathlib import Path
 from tempfile import TemporaryDirectory
 import unittest
 from unittest.mock import patch
 
-from audit import audit, digest
+from audit import audit, digest, span
 from demo import (COUNT, END, PAYLOAD, REFERENCE, SECTOR, address, create,
                   entry, set_fat, write_at)
 from fat32 import checksum, scan
@@ -47,8 +48,10 @@ class AuditTests(unittest.TestCase):
         self.assertEqual(r["excluded_slack"], 324)
         self.assertEqual((self.out / r["output"]).read_bytes(), PAYLOAD)
         self.assertEqual((r["reference_result"], split["reference_result"]), ("match", "different"))
-        self.assertEqual((self.out / split["output"]).read_bytes(), PAYLOAD[:512] + b"X" * 188)
-        self.assertEqual(len(list(self.out.glob("*.bin"))), 2)
+        self.assertEqual(split["sha256"], sha256(PAYLOAD[:512] + b"X" * 188).hexdigest())
+        self.assertNotIn("output", split)
+        self.assertEqual(len(list(self.out.glob("*.bin"))), 1)
+        self.assertEqual(c["exported"], 1)
         parsed = json.loads((self.out / "audit.json").read_text(encoding="utf-8"))
         self.assertTrue(parsed["stable"])
         self.assertIn(REFERENCE, (self.out / "audit.html").read_text(encoding="utf-8"))
@@ -56,6 +59,40 @@ class AuditTests(unittest.TestCase):
     def test_no_reference(self):
         c = audit(self.img, self.out)
         self.assertEqual(c["records"][0]["reference_result"], "unverified")
+        self.assertEqual(c["exported"], 0)
+        self.assertEqual({p.name for p in self.out.iterdir()}, {"audit.json", "audit.html"})
+
+    def test_wrong_reference_never_writes_candidates(self):
+        with patch("audit.span", wraps=span) as spans:
+            c = audit(self.img, self.out, reference="0" * 64)
+        self.assertEqual(spans.call_count, 2)
+        self.assertEqual(c["exported"], 0)
+        self.assertEqual({p.name for p in self.out.iterdir()}, {"audit.json", "audit.html"})
+        self.assertEqual([r["reference_result"] for r in c["records"]
+                          if "sha256" in r], ["different", "different"])
+
+    def test_staged_match_discarded_on_image_change(self):
+        with patch("audit.digest", side_effect=["a" * 64, REFERENCE, "b" * 64]):
+            with self.assertRaisesRegex(ValueError, "changed"):
+                audit(self.img, self.out, reference=REFERENCE)
+        self.assertFalse(list(self.out.rglob("*.bin")))
+        log = json.loads((self.out / "audit.json").read_text(encoding="utf-8"))
+        self.assertFalse(log["stable"])
+        self.assertEqual(log["exported"], 0)
+
+    def test_read_back_failure(self):
+        with patch("audit.digest", side_effect=["a" * 64, "b" * 64]):
+            with self.assertRaisesRegex(ValueError, "read-back"):
+                audit(self.img, self.out, reference=REFERENCE)
+        self.assertFalse(list(self.out.rglob("*.bin")))
+
+    def test_mismatch_does_not_use_budget(self):
+        self.change(address(2), entry(b"\xe5PLIT   DAT", 40, 700))
+        self.change(address(2) + 96, entry(b"\xe5LEAN   DAT", 10, 700))
+        c = audit(self.img, self.out, reference=REFERENCE, limit=700)
+        self.assertEqual(c["records"][0]["reference_result"], "different")
+        self.assertEqual(c["records"][3]["reference_result"], "match")
+        self.assertEqual(c["exported"], 1)
 
     def test_scan_only(self):
         c = audit(self.img, self.out, limit=0)
@@ -63,7 +100,7 @@ class AuditTests(unittest.TestCase):
         self.assertEqual(c["records"][0]["decision"], "budget exceeded")
 
     def test_cumulative_budget(self):
-        c = audit(self.img, self.out, limit=700)
+        c = audit(self.img, self.out, reference=REFERENCE, limit=700)
         self.assertEqual(len(list(self.out.glob("*.bin"))), 1)
         self.assertEqual(c["records"][3]["decision"], "budget exceeded")
 
@@ -147,7 +184,7 @@ class AuditTests(unittest.TestCase):
 
     def test_escaped_names_and_safe_export(self):
         self.change(address(2), entry(b"\xe5<TEST> DAT", 10, 700))
-        c = audit(self.img, self.out)
+        c = audit(self.img, self.out, reference=REFERENCE)
         html = (self.out / "audit.html").read_text(encoding="utf-8")
         self.assertIn("&lt;TEST&gt;", html)
         self.assertNotIn("<TEST>", html)

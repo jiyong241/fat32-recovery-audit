@@ -1,4 +1,4 @@
-"""Inspect a FAT32 image, export deleted-file candidates and write an audit trail."""
+"""Audit a FAT32 root directory. Only export bytes matching a reference SHA-256."""
 import argparse
 from dataclasses import asdict
 from hashlib import sha256
@@ -6,10 +6,11 @@ from html import escape
 import json
 from pathlib import Path
 import re
+from tempfile import TemporaryDirectory
 
 from fat32 import scan
 
-VERSION = "1.0"
+VERSION = "2.0"
 CHUNK = 1024 * 1024
 
 
@@ -21,26 +22,39 @@ def digest(stream):
     return h.hexdigest()
 
 
-def export(stream, record, out, reference):
-    filename = f"entry_{record['entry_offset']}.bin"
-    h = sha256()
+def span(stream, record):
+    """Read only the declared payload, excluding final-cluster slack."""
     stream.seek(record["byte_start"])
     remaining = record["size"]
+    while remaining:
+        part = stream.read(min(CHUNK, remaining))
+        if not part:
+            raise ValueError("Image ended inside a candidate")
+        yield part
+        remaining -= len(part)
+
+
+def check_and_stage(stream, record, out, reference):
+    """Do not create a file until the range passes an independent check."""
+    if not reference:
+        record["reference_result"] = "unverified"
+        return None
+    h = sha256()
+    for part in span(stream, record):
+        h.update(part)
+    record["sha256"] = h.hexdigest()
+    if h.hexdigest() != reference:
+        record["reference_result"] = "different"
+        return None
+    record["reference_result"] = "match"
+    filename = f"entry_{record['entry_offset']}.bin"
     with (out / filename).open("xb") as dst:
-        while remaining:
-            part = stream.read(min(CHUNK, remaining))
-            if not part:
-                raise ValueError("Image ended during export")
+        for part in span(stream, record):
             dst.write(part)
-            h.update(part)
-            remaining -= len(part)
     with (out / filename).open("rb") as check:
-        if digest(check) != h.hexdigest():
+        if digest(check) != reference:
             raise ValueError("Export failed read-back verification")
-    verdict = "unverified"
-    if reference:
-        verdict = "match" if h.hexdigest() == reference else "different"
-    record.update(output=filename, sha256=h.hexdigest(), reference_result=verdict)
+    return filename
 
 
 def html_report(case):
@@ -58,7 +72,8 @@ th{width:29%}td{font-family:monospace}section{break-inside:avoid}
 @media print{body{margin:0;font-size:10pt}}
 </style><main><h1>FAT32 recovery audit</h1>
 <p>Root directory only. Ranges use byte offsets with an exclusive end.
-Long names are hypotheses. A free span can contain unrelated data.</p><table>''',
+Long names are hypotheses. A free span can contain unrelated data.
+Only matches with a supplied SHA-256 are eligible for export.</p><table>''',
              pair("Image", case["image"]), pair("Image bytes", case["image_bytes"]),
              pair("SHA-256 before", case["before"]), pair("SHA-256 after", case["after"]),
              pair("Image check", "unchanged" if case["stable"] else "CHANGED - discard results"),
@@ -66,7 +81,8 @@ Long names are hypotheses. A free span can contain unrelated data.</p><table>'''
              pair("First data sector", g["first_data_sector"]),
              pair("Root chain", case["root_chain"]), pair("FAT indexes checked", g["checked_copies"]),
              pair("Reference SHA-256", case["reference"] or "none"),
-             pair("Deleted file entries", len(case["records"])), "</table>"]
+             pair("Deleted file entries", len(case["records"])),
+             pair("Files exported", case["exported"]), "</table>"]
     for r in case["records"]:
         parts.append(f"<section><h2>Entry at byte {r['entry_offset']}</h2><table>")
         for key in ("alias", "name_hint", "entry_hex", "size", "cluster", "last_cluster",
@@ -96,18 +112,28 @@ def audit(image, out, offset=0, reference=None, limit=64 * CHUNK):
         g, chain, records = scan(stream, offset)
         out.mkdir(parents=True, exist_ok=False)
         remaining = limit
-        for r in records:
-            if r["decision"] == "free span":
+        with TemporaryDirectory(dir=out) as scratch:
+            staged = []
+            for r in records:
+                if r["decision"] != "free span":
+                    continue
                 if r["size"] > remaining:
                     r["decision"] = "budget exceeded"
                     continue
-                export(stream, r, out, reference)
-                remaining -= r["size"]
-        after = digest(stream)
+                name = check_and_stage(stream, r, Path(scratch), reference)
+                if name:
+                    staged.append((r, name))
+                    remaining -= r["size"]
+            after = digest(stream)
+            if after == before:
+                for r, name in staged:
+                    (Path(scratch) / name).rename(out / name)
+                    r["output"] = name
     volume = dict(asdict(g), cluster_size=g.cluster_size, first_data_sector=g.first_data_sector)
     case = dict(version=VERSION, image=image.name, image_bytes=image_bytes, before=before,
                 after=after, stable=before == after, reference=reference, budget_bytes=limit,
-                volume=volume, root_chain=chain, records=records)
+                volume=volume, root_chain=chain, records=records,
+                exported=sum("output" in r for r in records))
     (out / "audit.json").write_text(json.dumps(case, indent=2) + "\n", encoding="utf-8")
     (out / "audit.html").write_text(html_report(case), encoding="utf-8")
     if before != after:
@@ -120,7 +146,7 @@ def main():
     p.add_argument("image", help="Raw volume or disk image file")
     p.add_argument("output", help="New case directory")
     p.add_argument("--offset", type=int, default=0, help="Volume start in bytes")
-    p.add_argument("--sha256", help="Optional known file digest, compared only after export")
+    p.add_argument("--sha256", help="Known file digest required for export. Omit for an audit only.")
     p.add_argument("--budget-mib", type=int, default=64, help="Total export limit in MiB, zero for scan only")
     a = p.parse_args()
     try:
@@ -132,7 +158,7 @@ def main():
     for r in c["records"]:
         print(f"Entry {r['entry_offset']}  {r['size']} bytes  {r['decision']}  "
               f"{r.get('output', '-')}  {r.get('reference_result', '-')}")
-    print("Reports written to audit.json and audit.html")
+    print(f"Files exported  {c['exported']}    Reports  audit.json and audit.html")
 
 
 if __name__ == "__main__":

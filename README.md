@@ -1,6 +1,6 @@
 # FAT32 Recovery Audit
 
-A read-only Python command-line tool for examining deleted file entries in the root directory of a FAT32 volume image. It explains which byte ranges it tried, why it skipped other entries, and whether an exported candidate matches a known SHA-256 digest.
+A read-only Python command-line tool for examining deleted file entries in the root directory of a FAT32 volume image. Version 2 exports only files whose bytes match a supplied SHA-256 reference. With no reference, the tool produces an audit without exporting files.
 
 Use Python 3.10 or later. All modules are in the standard library. Work with a copy of a raw image. Keep case data and output outside the repository.
 
@@ -26,7 +26,7 @@ Open `../demo_result/audit.html` locally or inspect `audit.json`. The fixture ha
 | 0 | Skipped | The directory entry has size zero. |
 | 70 | Skipped | A live root entry points to this start cluster despite the free FAT entry. |
 
-Seven deleted file records yield two exports and one exact reference match. A directory and a live file are excluded from the deleted-file count. The mismatch is deliberate. A free FAT entry cannot establish the former allocation order.
+Seven deleted file records yield two comparisons and one export. The directory and live file are excluded from the deleted-file count. The deliberate mismatch at cluster 40 illustrates why free FAT entries cannot establish the former allocation order. Repeat the audit with a new output folder and omit `--sha256` to see two unverified ranges and zero exports.
 
 ## Examine an image
 
@@ -37,7 +37,7 @@ python audit.py ../disk.img ../case02 --offset 1048576 --budget-mib 0
 ```
 
 - Supply the start of the volume as a byte offset. The default is zero. No partition discovery is performed.
-- The optional `--sha256` argument is the reference digest of one known file. The program compares every exported candidate to it after extraction. Other files can differ even if recovered correctly.
+- Supply the independently recorded SHA-256 of one known file using `--sha256` to enable export. A mismatch rules out identity with this reference. Other intact files will also be withheld.
 - The default export budget is 64 MiB across the entire case. Zero performs a metadata scan and integrity checks without exporting candidates. The output folder must not already exist.
 - A successful run writes a JSON log, a self-contained black-and-white HTML report and any candidates. Read the recorded offsets as half-open ranges, with the end excluded. Export names use decimal directory offsets and a fixed .bin extension. No filename from the evidence becomes an output path.
 - A failed run exits with code 2. Disregard partial output. A successful run can still contain no candidates.
@@ -48,7 +48,17 @@ python audit.py ../disk.img ../case02 --offset 1048576 --budget-mib 0
 2. Follow the root FAT chain, checking for cycles, invalid links and copy disagreement. Stop at the first zero directory marker. Record deleted regular-file slots starting with 0xE5.
 3. Keep the short alias's missing first byte unknown. An optional long-name hint assumes adjacent deleted slots remain in order and the short alias began with the same uppercase ASCII character. Check their checksum under that assumption. Lost ordinals and possible slot reuse make the hint uncertain.
 4. Derive the consecutive cluster span from the starting cluster and size. Require zero in the low 28 bits of every applicable FAT entry. Check both copies when mirrored and only the indicated active copy otherwise. Reject overlap with the root chain or any live start recorded in the root.
-5. Export exactly the recorded length, rehash the saved bytes and optionally compare with the reference. Rehash the complete image and flag any change. The tool never opens its input for writing.
+5. For each eligible span within the remaining budget, compare exactly the recorded length to the reference using SHA-256. Skip mismatches without consuming the budget. Stage each match under a generated name and hash the saved bytes again. Release staged files only if the final image digest equals the initial digest. The tool never opens its input for writing.
+
+## Reproduce the measurements
+
+```text
+python benchmark.py ../timing.csv
+```
+
+The benchmark creates two images with the same logical size. One has seven deleted records and the other has 1,024. Each has one match. The script checks output counts and digests, discards one warm-up per image and records seven runs by default. Use `--runs` to change the count. For a local case, add `--image` and optionally `--sha256` and `--offset`. Use a fresh CSV name each time.
+
+The timer covers one in-process audit including report creation. Fixture setup, interpreter startup, the benchmark's independent checks and cleanup are excluded. The CSV records total time, time in both full-image hashes and time in the directory scan and planning routine, all in nanoseconds. The remaining time includes candidate verification, export and reporting. Throughput divides one logical image size by median elapsed seconds. It measures job throughput under the current cache conditions. The image is read more than once.
 
 ## Limits
 
